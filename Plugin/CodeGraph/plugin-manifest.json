@@ -111,7 +111,7 @@
     "invocationCommands": [
       {
         "commandIdentifier": "SearchGraph",
-        "description": "在代码知识图谱中检索函数、方法、类、路由和模块，支持 BM25 自然语言搜索(query)、正则名称匹配(name_pattern/qn_pattern)和跨词向量语义搜索(semantic_query)。\n参数:\n- target (可选): 'backend'(默认, pi5plus4) 或 'frontend'(笔记本)\n- project (可选): 省略时按 target 自动填默认项目；新仓库请先用 ListProjects 查名称\n- query (可选): BM25 全文/自然语言词\n- name_pattern / qn_pattern (可选): 名称或全限定名正则\n- semantic_query (可选): 数组或逗号分隔关键词，如 \"send,publish\"\n- label / file_pattern / relationship / include_connected / exclude_entry_points / min_degree / max_degree / limit / offset (可选)\n注意: 同时传 query 与 name_pattern 时底层只按 query 搜索（忽略 name_pattern）。",
+        "description": "在代码知识图谱中检索函数、方法、类、路由和模块，支持 BM25 自然语言搜索(query)、正则名称匹配(name_pattern/qn_pattern)和跨词向量语义搜索(semantic_query)。\n参数:\n- target (可选): 'backend'(默认, pi5plus4) 或 'frontend'(笔记本)\n- project (可选): 省略时按 target 自动填默认项目；新仓库请先用 ListProjects 查名称\n- query (可选): BM25 全文/自然语言词\n- name_pattern / qn_pattern (可选): 名称或全限定名正则\n- semantic_query (可选): 数组或逗号分隔关键词，如 \"send,publish\"\n- label / file_pattern / relationship / include_connected / exclude_entry_points / min_degree / max_degree / limit / offset / semantic_limit / semantic_offset (可选)\n注意: 同时传 query 与 name_pattern 时底层只按 query 搜索（忽略 name_pattern）。",
         "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」SearchGraph「末」,\ntarget:「始」backend「末」,\nquery:「始」executePlugin「末」,\nlimit:「始」10「末」\n<<<[END_TOOL_REQUEST]>>>",
         "command": "SearchGraph"
       },
