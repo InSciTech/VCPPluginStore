@@ -727,3 +727,27 @@ test('resolveLocalCbmBinary auto-extracts bundled arch .tar.gz on first local ca
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.12.1 passthrough: GetSnippet source_mode enum and GetArchitecture path prefix', async () => {
+  const seen = [];
+  const mockRun = async ({ stdinData }) => {
+    seen.push(parseToolCallFromStdin(stdinData));
+    return { code: 0, signal: null, timedOut: false, stderr: '', stdout: mcpOkStdout({ ok: true }) };
+  };
+
+  await runRequest(
+    { command: 'GetSnippet', qualified_name: 'a.b.BigClass', source_mode: 'Outline' },
+    { config: BASE_CONFIG, runCommandFn: mockRun }
+  );
+  await runRequest(
+    { command: 'GetArchitecture', aspects: 'clusters', path: 'modules/' },
+    { config: BASE_CONFIG, runCommandFn: mockRun }
+  );
+
+  assert.equal(seen[0].arguments.source_mode, 'outline');
+  assert.equal(seen[1].arguments.path, 'modules/');
+  await assert.rejects(
+    () => runRequest({ command: 'GetSnippet', qualified_name: 'a.b.fn', source_mode: 'invalid' }, { config: BASE_CONFIG, runCommandFn: mockRun }),
+    /参数 source_mode 无效/
+  );
+});

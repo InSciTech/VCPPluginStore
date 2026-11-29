@@ -23,6 +23,7 @@ const ALLOWED_INDEX_MODES = new Set(['full', 'moderate', 'fast', 'cross-repo-int
 const ALLOWED_TRACE_MODES = new Set(['calls', 'data_flow', 'cross_service']);
 const ALLOWED_TRACE_DIRECTIONS = new Set(['both', 'inbound', 'outbound']);
 const ALLOWED_SEARCH_CODE_MODES = new Set(['compact', 'full', 'files']);
+const ALLOWED_SNIPPET_SOURCE_MODES = new Set(['auto', 'full', 'outline']);
 
 const BLOCKED_COMMANDS = new Set([
   'deleteproject',
@@ -517,6 +518,7 @@ const COMMAND_BUILDERS = {
       }
       const payload = { project, qualified_name: String(qn).trim() };
       assignIfDefined(payload, 'include_neighbors', parseBool(args.include_neighbors));
+      assignIfDefined(payload, 'source_mode', requireEnum(args.source_mode, ALLOWED_SNIPPET_SOURCE_MODES, 'source_mode'));
       return { project, payload };
     }
   },
@@ -528,6 +530,7 @@ const COMMAND_BUILDERS = {
       const project = resolveProject(args, targetCfg);
       const payload = { project };
       assignIfDefined(payload, 'aspects', parseStringArray(args.aspects, 'aspects'));
+      assignIfDefined(payload, 'path', cleanOptionalString(args.path));
       return { project, payload };
     }
   },

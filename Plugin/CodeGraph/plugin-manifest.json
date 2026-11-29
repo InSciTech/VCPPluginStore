@@ -111,7 +111,7 @@
     "invocationCommands": [
       {
         "commandIdentifier": "SearchGraph",
-        "description": "在代码知识图谱中检索函数、方法、类、路由和模块，支持 BM25 自然语言搜索(query)、正则名称匹配(name_pattern/qn_pattern)和跨词向量语义搜索(semantic_query)。\n参数:\n- target (可选): 'backend'(默认, pi5plus4) 或 'frontend'(笔记本)\n- project (可选): 省略时按 target 自动填默认项目；新仓库请先用 ListProjects 查名称\n- query (可选): BM25 全文/自然语言词\n- name_pattern / qn_pattern (可选): 名称或全限定名正则\n- semantic_query (可选): 数组或逗号分隔关键词，如 \"send,publish\"\n- label / file_pattern / relationship / include_connected / exclude_entry_points / min_degree / max_degree / limit / offset / semantic_limit / semantic_offset (可选)\n注意: 同时传 query 与 name_pattern 时底层只按 query 搜索（忽略 name_pattern）。",
+        "description": "在代码知识图谱中检索函数、方法、类、路由和模块，支持 BM25 自然语言搜索(query)、正则名称匹配(name_pattern/qn_pattern)和跨词向量语义搜索(semantic_query)。\n参数:\n- target (可选): 'backend'(默认, pi5plus4) 或 'frontend'(笔记本)\n- project (可选): 省略时按 target 自动填默认项目；新仓库请先用 ListProjects 查名称\n- query (可选): BM25 全文/自然语言词\n- name_pattern / qn_pattern (可选): 名称或全限定名正则\n- semantic_query (可选): 数组或逗号分隔关键词，如 \"send,publish\"\n- label / file_pattern / relationship / include_connected / exclude_entry_points / min_degree / max_degree / limit / offset / semantic_limit / semantic_offset (可选)\n注意: 同时传 query 与 name_pattern 时只按 query 匹配；v0.12.1 中 query 与 semantic_query 互斥会直接报错，且 label/file_pattern/offset 不作用于 semantic_query（语义翻页请用 semantic_limit/semantic_offset）。",
         "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」SearchGraph「末」,\ntarget:「始」backend「末」,\nquery:「始」executePlugin「末」,\nlimit:「始」10「末」\n<<<[END_TOOL_REQUEST]>>>",
         "command": "SearchGraph"
       },
@@ -123,13 +123,13 @@
       },
       {
         "commandIdentifier": "GetSnippet",
-        "description": "按 qualified_name（建议先由 SearchGraph 获取）精确读取函数/类源码，支持同时带出紧邻上下文。\n参数:\n- qualified_name (必需): 完整 qualified_name 或短名\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- include_neighbors (可选布尔)",
+        "description": "按 qualified_name（建议先由 SearchGraph 获取）精确读取函数/类源码，支持同时带出紧邻上下文。\n参数:\n- qualified_name (必需): 完整 qualified_name 或短名\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- include_neighbors (可选布尔)\n- source_mode (可选, v0.12.1): auto(默认，超200行容器自动返回大纲) | full(完整源码) | outline(成员大纲)",
         "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」GetSnippet「末」,\ntarget:「始」frontend「末」,\nqualified_name:「始」home-spike-workspace-Agents-Driven-Projects-vcp-chat.modules.messageRenderer.cleanupMermaidViewers「末」\n<<<[END_TOOL_REQUEST]>>>",
         "command": "GetSnippet"
       },
       {
         "commandIdentifier": "GetArchitecture",
-        "description": "获取项目高阶架构概览、包结构与 Leiden 调用图社区聚类(clusters)。推荐指定 aspects（如 \"overview\" 或 \"clusters,packages,hotspots,dependencies\"）。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- aspects (可选数组/逗号分隔): overview | clusters | packages | hotspots | dependencies | entry_points | routes | boundaries | layers | file_tree | all",
+        "description": "获取项目高阶架构概览、包结构与 Leiden 调用图社区聚类(clusters)。推荐指定 aspects（如 \"overview\" 或 \"clusters,packages,hotspots,dependencies\"）。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- aspects (可选数组/逗号分隔): overview | clusters | packages | hotspots | dependencies | entry_points | routes | boundaries | layers | file_tree | all\n- path (可选, v0.12.1): 仅分析指定目录前缀",
         "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」GetArchitecture「末」,\ntarget:「始」backend「末」,\naspects:「始」clusters,hotspots「末」\n<<<[END_TOOL_REQUEST]>>>",
         "command": "GetArchitecture"
       },
