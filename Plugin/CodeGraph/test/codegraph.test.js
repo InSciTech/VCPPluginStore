@@ -712,12 +712,16 @@ test('resolveLocalCbmBinary auto-extracts bundled arch .tar.gz on first local ca
     execFileSync('tar', ['-czf', archivePath, '-C', stageDir, 'codebase-memory-mcp']);
 
     if (process.platform === 'linux' && (process.arch === 'x64' || process.arch === 'arm64')) {
-      const resolved = resolveLocalCbmBinary('/nonexistent/path/cbm', { baseDir: tmpRoot });
+      // Explicit custom nonexistent path is not silently overridden
+      assert.equal(resolveLocalCbmBinary('/nonexistent/custom/cbm', { baseDir: tmpRoot }), '/nonexistent/custom/cbm');
+      // Default / unset bin path triggers bundled archive extraction when default binary is absent
+      const opts = { baseDir: tmpRoot, defaultBinPath: '/nonexistent/default/cbm' };
+      const resolved = resolveLocalCbmBinary(undefined, opts);
       const expectedBin = path.join(binDir, `codebase-memory-mcp-linux-${mappedArch}`);
       assert.equal(resolved, expectedBin);
       assert.ok(fs.existsSync(expectedBin));
       // Second call hits already-extracted binary directly
-      assert.equal(resolveLocalCbmBinary('/nonexistent/path/cbm', { baseDir: tmpRoot }), expectedBin);
+      assert.equal(resolveLocalCbmBinary(undefined, opts), expectedBin);
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

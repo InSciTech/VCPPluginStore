@@ -917,8 +917,16 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
  * 2) Otherwise look for pre-extracted or bundled .tar.gz inside plugin bin/ matching Linux arch.
  */
 function resolveLocalCbmBinary(configuredBinPath, options = {}) {
-  const candidate = configuredBinPath || DEFAULT_CBM_BIN;
+  const defaultBin = options.defaultBinPath || DEFAULT_CBM_BIN;
+  const candidate = configuredBinPath || defaultBin;
   if (candidate && fs.existsSync(candidate)) {
+    return candidate;
+  }
+  const allowBundledFallback =
+    options.allowBundledFallback === true ||
+    !configuredBinPath ||
+    configuredBinPath === defaultBin;
+  if (!allowBundledFallback) {
     return candidate;
   }
   const baseDir = options.baseDir || __dirname;
