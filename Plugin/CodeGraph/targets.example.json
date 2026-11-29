@@ -1,0 +1,24 @@
+{
+  "defaultTarget": "backend",
+  "targets": {
+    "backend": {
+      "label": "VCP Backend Server",
+      "aliases": ["local", "pi", "pi5", "pi5plus4", "server", "vcp"],
+      "transport": "local",
+      "binPath": "/home/spike/.local/bin/codebase-memory-mcp",
+      "defaultProject": "home-spike-workspace-Agents-Driven-Projects-vcp",
+      "defaultRepoPath": "/home/spike/workspace/Agents-Driven-Projects/vcp",
+      "defaultBaseBranch": "custom-main"
+    },
+    "frontend": {
+      "label": "Laptop VCPChat Frontend",
+      "aliases": ["laptop", "client", "chat", "vcp-chat", "vcpchat"],
+      "transport": "ssh",
+      "hostId": "laptop",
+      "binPath": "/home/spike/.local/bin/codebase-memory-mcp",
+      "defaultProject": "home-spike-workspace-Agents-Driven-Projects-vcp-chat",
+      "defaultRepoPath": "/home/spike/workspace/Agents-Driven-Projects/vcp-chat",
+      "defaultBaseBranch": "custom-main"
+    }
+  }
+}

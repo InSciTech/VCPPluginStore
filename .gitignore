@@ -1,0 +1,6 @@
+Plugin/*/config.env
+Plugin/*/targets.json
+Plugin/CodeGraph/bin/*
+!Plugin/CodeGraph/bin/*.tar.gz
+node_modules/
+.DS_Store

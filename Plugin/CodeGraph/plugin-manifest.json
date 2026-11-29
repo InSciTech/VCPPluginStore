@@ -1,0 +1,180 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "CodeGraph",
+  "displayName": "代码知识图谱 (CodeGraph)",
+  "version": "1.0.0",
+  "description": "统一双端代码知识图谱插件（基于 codebase-memory-mcp）：通过 target 参数在后端（backend=pi5plus4，默认）与前端（frontend=laptop，SSH 路由）之间切换，支持函数/类/路由检索、调用链与数据流追踪、Leiden 架构聚类、源码 Snippet 读取、图谱增强正则搜索、Cypher 查询、项目清单与 moderate/full 建图。",
+  "author": "VCP Team",
+  "pluginType": "synchronous",
+  "entryPoint": {
+    "type": "nodejs",
+    "command": "node CodeGraph.js"
+  },
+  "communication": {
+    "protocol": "stdio",
+    "timeout": 195000
+  },
+  "configSchema": {
+    "CODEGRAPH_CBM_BIN": {
+      "type": "string",
+      "description": "backend (本地 pi5plus4) codebase-memory-mcp 二进制绝对路径",
+      "default": "/home/spike/.local/bin/codebase-memory-mcp"
+    },
+    "CODEGRAPH_DEFAULT_TARGET": {
+      "type": "string",
+      "description": "省略 target 时的默认目标端（backend 或 frontend）",
+      "default": "backend"
+    },
+    "CODEGRAPH_DEFAULT_INDEX_MODE": {
+      "type": "string",
+      "description": "IndexRepository 省略 mode 时的默认索引强度",
+      "default": "moderate"
+    },
+    "CODEGRAPH_QUERY_TIMEOUT_MS": {
+      "type": "integer",
+      "description": "查询类命令超时毫秒数",
+      "default": 30000
+    },
+    "CODEGRAPH_INDEX_TIMEOUT_MS": {
+      "type": "integer",
+      "description": "建图命令（IndexRepository）超时毫秒数",
+      "default": 180000
+    },
+    "CODEGRAPH_MAX_OUTPUT_CHARS": {
+      "type": "integer",
+      "description": "单次返回正文最大字符上限",
+      "default": 40000
+    },
+    "CODEGRAPH_DEBUG": {
+      "type": "boolean",
+      "description": "是否输出调试日志到 stderr",
+      "default": false
+    },
+    "CODEGRAPH_BACKEND_PROJECT": {
+      "type": "string",
+      "description": "backend (pi5plus4) 省略 project 时的默认项目名",
+      "default": "home-spike-workspace-Agents-Driven-Projects-vcp"
+    },
+    "CODEGRAPH_BACKEND_REPO": {
+      "type": "string",
+      "description": "backend (pi5plus4) IndexRepository 传 'default' 时的默认仓库路径",
+      "default": "/home/spike/workspace/Agents-Driven-Projects/vcp"
+    },
+    "CODEGRAPH_BACKEND_BASE_BRANCH": {
+      "type": "string",
+      "description": "backend 默认仓库 DetectChanges 省略 base_branch 时的默认基准分支",
+      "default": "custom-main"
+    },
+    "CODEGRAPH_FRONTEND_HOST_ID": {
+      "type": "string",
+      "description": "frontend 在 LinuxShellExecutor/hosts.json 中对应的主机 ID",
+      "default": "laptop"
+    },
+    "CODEGRAPH_FRONTEND_PROJECT": {
+      "type": "string",
+      "description": "frontend (laptop) 省略 project 时的默认项目名",
+      "default": "home-spike-workspace-Agents-Driven-Projects-vcp-chat"
+    },
+    "CODEGRAPH_FRONTEND_REPO": {
+      "type": "string",
+      "description": "frontend (laptop) IndexRepository 传 'default' 时的默认仓库路径",
+      "default": "/home/spike/workspace/Agents-Driven-Projects/vcp-chat"
+    },
+    "CODEGRAPH_FRONTEND_BASE_BRANCH": {
+      "type": "string",
+      "description": "frontend 默认仓库 DetectChanges 省略 base_branch 时的默认基准分支",
+      "default": "custom-main"
+    },
+    "CODEGRAPH_FRONTEND_CBM_BIN": {
+      "type": "string",
+      "description": "frontend (laptop) codebase-memory-mcp 二进制绝对路径",
+      "default": "/home/spike/.local/bin/codebase-memory-mcp"
+    },
+    "CODEGRAPH_FRONTEND_SSH_HOST": {
+      "type": "string",
+      "description": "frontend SSH 主机覆盖（留空则读取 hosts.json）"
+    },
+    "CODEGRAPH_FRONTEND_SSH_PORT": {
+      "type": "integer",
+      "description": "frontend SSH 端口覆盖（留空则读取 hosts.json）"
+    },
+    "CODEGRAPH_FRONTEND_SSH_USER": {
+      "type": "string",
+      "description": "frontend SSH 用户名覆盖（留空则读取 hosts.json）"
+    },
+    "CODEGRAPH_FRONTEND_SSH_KEY": {
+      "type": "string",
+      "description": "frontend SSH 私钥路径覆盖（留空则读取 hosts.json）"
+    }
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "SearchGraph",
+        "description": "在代码知识图谱中检索函数、方法、类、路由和模块，支持 BM25 自然语言搜索(query)、正则名称匹配(name_pattern/qn_pattern)和跨词向量语义搜索(semantic_query)。\n参数:\n- target (可选): 'backend'(默认, pi5plus4) 或 'frontend'(笔记本)\n- project (可选): 省略时按 target 自动填默认项目；新仓库请先用 ListProjects 查名称\n- query (可选): BM25 全文/自然语言词\n- name_pattern / qn_pattern (可选): 名称或全限定名正则\n- semantic_query (可选): 数组或逗号分隔关键词，如 \"send,publish\"\n- label / file_pattern / relationship / include_connected / exclude_entry_points / min_degree / max_degree / limit / offset (可选)\n注意: 同时传 query 与 name_pattern 时底层只按 query 搜索（忽略 name_pattern）。",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」SearchGraph「末」,\ntarget:「始」backend「末」,\nquery:「始」executePlugin「末」,\nlimit:「始」10「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "SearchGraph"
+      },
+      {
+        "commandIdentifier": "TracePath",
+        "description": "追踪函数/路由的上下游调用链(calls)、参数数据流(data_flow)或跨服务 HTTP/异步调用(cross_service)。\n参数:\n- function_name (必需): 目标函数名或 qualified_name\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- mode (可选): calls | data_flow | cross_service\n- direction (可选): both | inbound | outbound\n- depth (可选, 默认 3) / parameter_name / edge_types / include_tests / risk_labels",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」TracePath「末」,\ntarget:「始」backend「末」,\nfunction_name:「始」executePlugin「末」,\ndirection:「始」both「末」,\ndepth:「始」2「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "TracePath"
+      },
+      {
+        "commandIdentifier": "GetSnippet",
+        "description": "按 qualified_name（建议先由 SearchGraph 获取）精确读取函数/类源码，支持同时带出紧邻上下文。\n参数:\n- qualified_name (必需): 完整 qualified_name 或短名\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- include_neighbors (可选布尔)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」GetSnippet「末」,\ntarget:「始」frontend「末」,\nqualified_name:「始」home-spike-workspace-Agents-Driven-Projects-vcp-chat.modules.messageRenderer.cleanupMermaidViewers「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "GetSnippet"
+      },
+      {
+        "commandIdentifier": "GetArchitecture",
+        "description": "获取项目高阶架构概览、包结构与 Leiden 调用图社区聚类(clusters)。推荐指定 aspects（如 \"overview\" 或 \"clusters,packages,hotspots,dependencies\"）。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- aspects (可选数组/逗号分隔): overview | clusters | packages | hotspots | dependencies | entry_points | routes | boundaries | layers | file_tree | all",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」GetArchitecture「末」,\ntarget:「始」backend「末」,\naspects:「始」clusters,hotspots「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "GetArchitecture"
+      },
+      {
+        "command": "GetGraphSchema",
+        "commandIdentifier": "GetGraphSchema",
+        "description": "获取目标项目代码图谱的节点标签、边类型及精确可查询属性清单，适合在编写复杂 QueryGraph Cypher 前先探测属性名。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」GetGraphSchema「末」,\ntarget:「始」backend「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "commandIdentifier": "SearchCode",
+        "description": "图谱增强型源码正则搜索：先 grep 命中再结合调用图按函数去重排序。\n参数:\n- pattern (必需): 文本或正则\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- mode (可选): compact(默认) | full | files\n- file_pattern / path_filter / regex / context / limit (可选)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」SearchCode「末」,\ntarget:「始」backend「末」,\npattern:「始」messageForAI「末」,\nlimit:「始」5「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "SearchCode"
+      },
+      {
+        "commandIdentifier": "QueryGraph",
+        "description": "执行 Cypher 图查询，用于多跳依赖分析、复杂度与热点扫描(transitive_loop_depth, linear_scan_in_loop 等)。\n参数:\n- query (必需): Cypher 查询语句\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- max_rows (可选整数)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」QueryGraph「末」,\ntarget:「始」backend「末」,\nquery:「始」MATCH (f:Function) RETURN f.qualified_name, f.complexity ORDER BY f.complexity DESC LIMIT 5「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "QueryGraph"
+      },
+      {
+        "commandIdentifier": "ListProjects",
+        "description": "列出目标机上所有已建图项目名称、本地路径(root_path)、节点/边数量与数据库大小。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」ListProjects「末」,\ntarget:「始」frontend「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "ListProjects"
+      },
+      {
+        "commandIdentifier": "IndexRepository",
+        "description": "在目标机上为指定本地仓库建立或更新代码知识图谱。默认使用 mode='moderate'（含完整调用解析与语义向量，跳过测试/文档/构建产物与 C #define 宏）。\n参数:\n- repo_path (必需): 目标机上的仓库绝对路径，或传 'default' 表示当前 target 默认仓库\n- target (可选): 'backend'(默认) 或 'frontend'\n- mode (可选, 默认 'moderate'): moderate | full | fast | cross-repo-intelligence\n- persistence (可选布尔) / target_projects (可选数组)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」IndexRepository「末」,\ntarget:「始」backend「末」,\nrepo_path:「始」default「末」,\nmode:「始」moderate「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "IndexRepository"
+      },
+      {
+        "commandIdentifier": "IndexStatus",
+        "description": "检查目标项目代码图谱的索引状态。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」IndexStatus「末」,\ntarget:「始」backend「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "IndexStatus"
+      },
+      {
+        "commandIdentifier": "DetectChanges",
+        "description": "结合 Git diff 分析近期代码改动及图谱调用受影响范围；默认仓库省略 base_branch 时自动按 custom-main 对比（若仅需变更文件列表可传 scope='files'，也可传 since='HEAD~3'）。\n参数:\n- target (可选): 'backend'(默认) 或 'frontend'\n- project (可选)\n- base_branch (可选) / depth (可选) / scope (可选: 'files'|'symbols') / since (可选)",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」CodeGraph「末」,\ncommand:「始」DetectChanges「末」,\ntarget:「始」backend「末」,\nscope:「始」files「末」\n<<<[END_TOOL_REQUEST]>>>",
+        "command": "DetectChanges"
+      }
+    ]
+  }
+}
