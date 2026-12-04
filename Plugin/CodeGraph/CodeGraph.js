@@ -8,6 +8,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
 const { spawn, execFileSync } = require('child_process');
 
 const DEFAULT_CBM_BIN = '/home/spike/.local/bin/codebase-memory-mcp';
@@ -840,11 +841,23 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
 
     const stdoutChunks = [];
     const stderrChunks = [];
+    const stdoutDecoder = new StringDecoder('utf8');
+    let stdoutLineBuf = '';
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
     let timedOut = false;
+    let stdinClosed = false;
     let killTimer = null;
+    let postReplyTimer = null;
+
+    const closeStdin = () => {
+      if (stdinClosed) return;
+      stdinClosed = true;
+      try {
+        child.stdin.end();
+      } catch (_) {}
+    };
 
     const clearTimers = () => {
       clearTimeout(timer);
@@ -852,17 +865,39 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
         clearTimeout(killTimer);
         killTimer = null;
       }
+      if (postReplyTimer) {
+        clearTimeout(postReplyTimer);
+        postReplyTimer = null;
+      }
+    };
+
+    const schedulePostReplyExit = () => {
+      if (postReplyTimer || settled) return;
+      postReplyTimer = setTimeout(() => {
+        try {
+          child.kill('SIGTERM');
+        } catch (_) {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch (_) {}
+        }, 1000);
+        killTimer.unref();
+      }, 5000);
+      postReplyTimer.unref();
     };
 
     const finishError = (err) => {
       if (settled) return;
       settled = true;
+      closeStdin();
       clearTimers();
       reject(err);
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
+      closeStdin();
       try {
         child.kill('SIGTERM');
       } catch (_) {}
@@ -877,12 +912,34 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
     child.stdout.on('data', (chunk) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes > MAX_EXEC_OUTPUT_BYTES) {
+        closeStdin();
         try {
           child.kill('SIGKILL');
         } catch (_) {}
         return finishError(new Error(`stdout 超过上限 (${MAX_EXEC_OUTPUT_BYTES} bytes)`));
       }
       stdoutChunks.push(chunk);
+
+      if (!stdinClosed) {
+        stdoutLineBuf += stdoutDecoder.write(chunk);
+        let nlIdx;
+        while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
+          const line = stdoutLineBuf.slice(0, nlIdx).trim();
+          stdoutLineBuf = stdoutLineBuf.slice(nlIdx + 1);
+          if (!line.startsWith('{')) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch (_) {
+            continue;
+          }
+          if (msg && (msg.id === 2 || (msg.id === 1 && msg.error))) {
+            closeStdin();
+            schedulePostReplyExit();
+            break;
+          }
+        }
+      }
     });
 
     child.stderr.on('data', (chunk) => {
@@ -897,6 +954,7 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
     child.on('close', (code, signal) => {
       if (settled) return;
       settled = true;
+      stdinClosed = true;
       clearTimers();
       resolve({
         code,
@@ -910,7 +968,9 @@ function defaultRunCommand({ cmd, cmdArgs, stdinData, timeoutMs }) {
     child.stdin.on('error', () => {
       // Close handler reports actual exit status/stderr if child exits early
     });
-    child.stdin.end(stdinData, 'utf8');
+    // Keep stdin open until the MCP tools/call (id=2) reply arrives so long-running
+    // commands (e.g. IndexRepository) do not hit server-side stdin-EOF shutdown timers.
+    child.stdin.write(stdinData, 'utf8');
   });
 }
 
@@ -1414,6 +1474,7 @@ module.exports = {
   buildMcpStdioInput,
   extractMcpToolResponse,
   resolveLocalCbmBinary,
+  defaultRunCommand,
   executeCbmMcp,
   runRequest,
   COMMAND_BUILDERS

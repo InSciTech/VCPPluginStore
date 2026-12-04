@@ -14,6 +14,7 @@ const {
   buildRemoteSshArgs,
   buildMcpStdioInput,
   resolveLocalCbmBinary,
+  defaultRunCommand,
   runRequest
 } = require('../CodeGraph');
 
@@ -750,4 +751,69 @@ test('v0.12.1 passthrough: GetSnippet source_mode enum and GetArchitecture path 
     () => runRequest({ command: 'GetSnippet', qualified_name: 'a.b.fn', source_mode: 'invalid' }, { config: BASE_CONFIG, runCommandFn: mockRun }),
     /参数 source_mode 无效/
   );
+});
+
+test('defaultRunCommand keeps stdin open until id=2 (or id=1 error) arrives, then closes stdin cleanly', async () => {
+  const script = `
+    let buf = '';
+    let stdinEndedBeforeReply = false;
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      buf += chunk;
+      const lines = buf.split('\\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.id === 1) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+        } else if (msg.id === 2) {
+          setTimeout(() => {
+            if (stdinEndedBeforeReply) {
+              process.exit(0);
+            }
+            const payload = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: '{"ok":"中文分片"}' }] } }) + '\\n';
+            const raw = Buffer.from(payload, 'utf8');
+            const mid = raw.indexOf(Buffer.from('中文', 'utf8')) + 2;
+            process.stdout.write(raw.subarray(0, mid));
+            setTimeout(() => process.stdout.write(raw.subarray(mid)), 20);
+          }, 80);
+        }
+      }
+    });
+    process.stdin.on('end', () => {
+      stdinEndedBeforeReply = true;
+      process.exit(0);
+    });
+  `;
+  const stdinData = buildMcpStdioInput('index_repository', { repo_path: '/tmp/repo' });
+  const res = await defaultRunCommand({
+    cmd: process.execPath,
+    cmdArgs: ['-e', script],
+    stdinData,
+    timeoutMs: 5000
+  });
+  assert.equal(res.timedOut, false);
+  assert.equal(res.code, 0);
+  assert.match(res.stdout, /"id":2/);
+  assert.match(res.stdout, /中文分片/);
+
+  const initErrScript = `
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      if (chunk.includes('"id":1')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32600, message: 'bad init' } }) + '\\n');
+      }
+    });
+    process.stdin.on('end', () => process.exit(0));
+  `;
+  const errRes = await defaultRunCommand({
+    cmd: process.execPath,
+    cmdArgs: ['-e', initErrScript],
+    stdinData,
+    timeoutMs: 5000
+  });
+  assert.equal(errRes.timedOut, false);
+  assert.equal(errRes.code, 0);
+  assert.match(errRes.stdout, /bad init/);
 });
