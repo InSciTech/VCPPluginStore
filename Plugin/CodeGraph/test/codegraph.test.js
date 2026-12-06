@@ -15,7 +15,16 @@ const {
   buildMcpStdioInput,
   resolveLocalCbmBinary,
   defaultRunCommand,
-  runRequest
+  runRequest,
+  initialize,
+  processToolCall,
+  shutdown,
+  PersistentMcpSession,
+  McpSessionManager,
+  executeResidentRequest,
+  computeTargetConfigFingerprint,
+  buildSsh2ConnectConfig,
+  expandHomePath
 } = require('../CodeGraph');
 
 const BASE_CONFIG = loadRuntimeConfig({
@@ -240,7 +249,7 @@ test('runRequest surfaces MCP isError/timeouts and truncates oversized results c
   const timeoutRun = async () => ({ code: null, signal: 'SIGTERM', timedOut: true, stdout: '', stderr: '' });
   await assert.rejects(
     () => runRequest({ command: 'IndexStatus', timeout: 500000 }, { config: BASE_CONFIG, runCommandFn: timeoutRun }),
-    /执行超时 \(190000ms\)/
+    /执行超时 \(115000ms\)/
   );
 
   const bigRun = async () => ({
@@ -816,4 +825,444 @@ test('defaultRunCommand keeps stdin open until id=2 (or id=1 error) arrives, the
   assert.equal(errRes.timedOut, false);
   assert.equal(errRes.code, 0);
   assert.match(errRes.stdout, /bad init/);
+});
+
+function createMockTransport({ handler }) {
+  let stdoutCb = null;
+  let stderrCb = null;
+  let closeCb = null;
+  let closed = false;
+  return {
+    closed: () => closed,
+    emitStdout(chunk) {
+      if (stdoutCb) stdoutCb(chunk);
+    },
+    emitStderr(chunk) {
+      if (stderrCb) stderrCb(chunk);
+    },
+    emitClose(info) {
+      if (!closed) {
+        closed = true;
+        if (closeCb) closeCb(info);
+      }
+    },
+    write(data) {
+      if (closed) throw new Error('closed');
+      for (const line of String(data).split('\n')) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        handler(msg, this);
+      }
+    },
+    onStdout(fn) {
+      stdoutCb = fn;
+    },
+    onStderr(fn) {
+      stderrCb = fn;
+    },
+    onClose(fn) {
+      closeCb = fn;
+    },
+    async close() {
+      closed = true;
+    }
+  };
+}
+
+test('PersistentMcpSession handles StringDecoder multi-byte splits, ignores non-JSON preamble, and allows cumulative >16MB across requests', async () => {
+  const seenIds = [];
+  const transport = createMockTransport({
+    handler(msg, t) {
+      if (msg.id === 1) {
+        t.emitStdout('WARNING: non-json banner\n{bad json\n');
+        t.emitStdout(Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05' } }) + '\n'));
+      } else if (msg.id) {
+        seenIds.push(msg.id);
+        const bigStr = 'A'.repeat(6 * 1024 * 1024) + '中文分片测试';
+        const line = JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ msg: bigStr }) }] }
+        }) + '\n';
+        const raw = Buffer.from(line, 'utf8');
+        const idx = raw.indexOf(Buffer.from('中文分片测试', 'utf8')) + 2;
+        setTimeout(() => {
+          t.emitStdout(raw.subarray(0, idx));
+          setTimeout(() => t.emitStdout(raw.subarray(idx)), 5);
+        }, 5);
+      }
+    }
+  });
+
+  const session = new PersistentMcpSession({
+    targetName: 'backend',
+    targetCfg: BASE_CONFIG.targets.backend,
+    fingerprint: 'fp1',
+    transport
+  });
+  await session.initializeSession();
+
+  for (let i = 0; i < 3; i++) {
+    const res = await session.callTool('search_code', { pattern: 'x' }, { timeoutMs: 5000 });
+    assert.match(res.msg, /中文分片测试$/);
+  }
+  assert.deepEqual(seenIds, [2, 3, 4]);
+  assert.equal(session.destroyed, false);
+  await session.destroy();
+});
+
+test('PersistentMcpSession trips per-line 16MB guard and timeout circuit-breaker isolates poison queries', async () => {
+  const transport = createMockTransport({
+    handler(msg, t) {
+      if (msg.id === 1) {
+        t.emitStdout(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+      }
+    }
+  });
+
+  const session = new PersistentMcpSession({
+    targetName: 'backend',
+    targetCfg: BASE_CONFIG.targets.backend,
+    fingerprint: 'fp1',
+    transport
+  });
+  await session.initializeSession();
+
+  await assert.rejects(
+    () => session.callTool('query_graph', { query: 'MATCH (n) RETURN n' }, { timeoutMs: 40, destroyOnTimeout: true }),
+    /执行超时/
+  );
+  assert.equal(session.destroyed, true);
+
+  const transport2 = createMockTransport({
+    handler(msg, t) {
+      if (msg.id === 1) t.emitStdout(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+      else if (msg.id) {
+        t.emitStdout('{"jsonrpc":"2.0","id":' + msg.id + ',"result":{"content":[{"type":"text","text":"' + 'X'.repeat(16 * 1024 * 1024 + 64) + '"}]}}');
+      }
+    }
+  });
+  const session2 = new PersistentMcpSession({
+    targetName: 'backend',
+    targetCfg: BASE_CONFIG.targets.backend,
+    fingerprint: 'fp1',
+    transport: transport2
+  });
+  await session2.initializeSession();
+  await assert.rejects(
+    () => session2.callTool('query_graph', { query: 'MATCH (n) RETURN n' }, { timeoutMs: 5000 }),
+    /超过.*安全上限/
+  );
+  assert.equal(session2.destroyed, true);
+});
+
+test('McpSessionManager retries read-only call once on unexpected session drop (including queued calls) and respects AbortSignal', async () => {
+  const manager = new McpSessionManager({ baseDir: __dirname });
+  let connectCount = 0;
+
+  manager.ensureSession = async function (targetName) {
+    const existing = this.sessions.get(targetName);
+    if (existing && !existing.destroyed && existing.ready) return existing;
+    connectCount += 1;
+    const currentConn = connectCount;
+    const transport = createMockTransport({
+      handler(msg, t) {
+        if (msg.id === 1) {
+          t.emitStdout(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+        } else if (msg.id && msg.params?.name === 'search_graph') {
+          if (currentConn === 1) {
+            setTimeout(() => t.emitClose({ exitCode: 255 }), 10);
+          } else {
+            setTimeout(() => {
+              t.emitStdout(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { content: [{ type: 'text', text: JSON.stringify({ results: [{ name: 'okAfterRetry' }] }) }] }
+                }) + '\n'
+              );
+            }, 5);
+          }
+        }
+      }
+    });
+    const session = new PersistentMcpSession({
+      targetName,
+      targetCfg: BASE_CONFIG.targets.frontend,
+      fingerprint: 'fp',
+      transport
+    });
+    session.onDestroyed(() => {
+      if (this.sessions.get(targetName) === session) this.sessions.delete(targetName);
+    });
+    await session.initializeSession();
+    this.sessions.set(targetName, session);
+    return session;
+  };
+
+  const [r1, r2] = await Promise.all([
+    manager.callWithResilience({
+      targetName: 'frontend',
+      targetCfg: BASE_CONFIG.targets.frontend,
+      config: BASE_CONFIG,
+      command: 'SearchGraph',
+      mcpTool: 'search_graph',
+      payload: { project: 'p', query: 'a' },
+      timeoutMs: 2000
+    }),
+    manager.callWithResilience({
+      targetName: 'frontend',
+      targetCfg: BASE_CONFIG.targets.frontend,
+      config: BASE_CONFIG,
+      command: 'SearchGraph',
+      mcpTool: 'search_graph',
+      payload: { project: 'p', query: 'b' },
+      timeoutMs: 2000
+    })
+  ]);
+  assert.equal(r1.results[0].name, 'okAfterRetry');
+  assert.equal(r2.results[0].name, 'okAfterRetry');
+  assert.equal(connectCount, 2);
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      manager.callWithResilience({
+        targetName: 'frontend',
+        targetCfg: BASE_CONFIG.targets.frontend,
+        config: BASE_CONFIG,
+        command: 'SearchGraph',
+        mcpTool: 'search_graph',
+        payload: { project: 'p', query: 'c' },
+        timeoutMs: 2000,
+        signal: ac.signal
+      }),
+    { name: 'AbortError', message: /已被取消/ }
+  );
+  await manager.closeAll();
+});
+
+test('executeResidentRequest handles async IndexRepository (succeeded/cancelled/cross-repo) and freshness filter (commit mismatch only)', async () => {
+  const manager = new McpSessionManager({ baseDir: __dirname });
+  const calls = [];
+  let statusPolls = 0;
+  let mockFreshnessReasons = ['tracked_changes_present', 'untracked_not_indexed'];
+
+  const transport = createMockTransport({
+    handler(msg, t) {
+      if (msg.id === 1) {
+        t.emitStdout(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+        return;
+      }
+      if (!msg.id) return;
+      const name = msg.params.name;
+      const args = msg.params.arguments;
+      calls.push({ name, args });
+
+      let payloadOut;
+      if (name === 'index_repository') {
+        if (args.status) {
+          statusPolls += 1;
+          if (args.repo_path === '/tmp/cancel-repo') {
+            payloadOut = { project: 'tmp-cancel-repo', state: 'cancelled' };
+          } else {
+            payloadOut = statusPolls === 1
+              ? { project: 'tmp-ok-repo', state: 'running', async: true }
+              : { project: 'tmp-ok-repo', state: 'succeeded', async: true, finished_at: '2026-12-06T07:00:00Z' };
+          }
+        } else if (args.mode === 'cross-repo-intelligence') {
+          assert.equal(args.async, undefined);
+          payloadOut = { status: 'ok', links: 4 };
+        } else {
+          assert.equal(args.async, true);
+          payloadOut = args.repo_path === '/tmp/cancel-repo'
+            ? { project: 'tmp-cancel-repo', state: 'queued', async: true }
+            : { project: 'tmp-ok-repo', state: 'queued', async: true };
+        }
+      } else if (name === 'index_status') {
+        payloadOut = args.verbose
+          ? { project: args.project, freshness: { verdict: 'stale', reasons: mockFreshnessReasons } }
+          : { project: args.project, nodes: 120, edges: 340, status: 'indexed' };
+      } else if (name === 'search_graph') {
+        payloadOut = { results: [{ name: 'fnA' }] };
+      }
+
+      t.emitStdout(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(payloadOut) }] }
+        }) + '\n'
+      );
+    }
+  });
+
+  const session = new PersistentMcpSession({
+    targetName: 'backend',
+    targetCfg: BASE_CONFIG.targets.backend,
+    fingerprint: computeTargetConfigFingerprint(BASE_CONFIG.targets.backend),
+    transport
+  });
+  await session.initializeSession();
+  manager.ensureSession = async () => session;
+  manager.sessions.set('backend', session);
+
+  const q1 = await executeResidentRequest(
+    { command: 'SearchGraph', query: 'fnA' },
+    { sessionManager: manager, config: BASE_CONFIG, pollIntervalMs: 15 }
+  );
+  assert.doesNotMatch(q1.result.content[0].text, /图谱新鲜度提示/);
+
+  manager.freshnessCache.clear();
+  mockFreshnessReasons = ['indexed_checkout_mismatch', 'tracked_changes_present'];
+  const q2 = await executeResidentRequest(
+    { command: 'SearchGraph', query: 'fnA' },
+    { sessionManager: manager, config: BASE_CONFIG, pollIntervalMs: 15 }
+  );
+  assert.match(q2.result.content[0].text, /图谱新鲜度提示.*indexed_checkout_mismatch/);
+
+  const idxOk = await executeResidentRequest(
+    { command: 'IndexRepository', repo_path: '/tmp/ok-repo', index_worktree: true },
+    { sessionManager: manager, config: BASE_CONFIG, pollIntervalMs: 15 }
+  );
+  assert.match(idxOk.result.content[0].text, /"nodes": 120/);
+  assert.equal(calls.some((c) => c.name === 'index_repository' && c.args.index_worktree === true && c.args.async === true), true);
+
+  await assert.rejects(
+    () => executeResidentRequest(
+      { command: 'IndexRepository', repo_path: '/tmp/cancel-repo' },
+      { sessionManager: manager, config: BASE_CONFIG, pollIntervalMs: 15 }
+    ),
+    /cancelled/
+  );
+
+  const cri = await executeResidentRequest(
+    { command: 'IndexRepository', repo_path: '/tmp/ok-repo', mode: 'cross-repo-intelligence' },
+    { sessionManager: manager, config: BASE_CONFIG, pollIntervalMs: 15 }
+  );
+  assert.match(cri.result.content[0].text, /"links": 4/);
+
+  await manager.closeAll();
+});
+
+test('buildSsh2ConnectConfig expands ~/ key paths, preserves password/passphrase, and shutdown finishes within 1s', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tmpDir = fs.mkdtempSync('/tmp/cg-ssh-test-');
+  const keyFile = path.join(tmpDir, 'test_key');
+  fs.writeFileSync(keyFile, 'DUMMY-PRIVATE-KEY');
+  try {
+    const expanded = expandHomePath('~/test_key');
+    assert.equal(expanded, path.join(os.homedir(), 'test_key'));
+
+    const cfg = buildSsh2ConnectConfig(
+      {
+        ssh: {
+          host: '192.168.6.210',
+          port: 22,
+          username: 'spike',
+          privateKeyPath: keyFile,
+          passphrase: 'sec',
+          password: 'pw',
+          connectTimeoutSec: 8
+        }
+      },
+      fs
+    );
+    assert.equal(cfg.readyTimeout, 5000);
+    assert.equal(cfg.keepaliveInterval, 4000);
+    assert.equal(cfg.keepaliveCountMax, 2);
+    assert.equal(cfg.passphrase, 'sec');
+    assert.equal(cfg.password, 'pw');
+    assert.equal(cfg.privateKey.toString(), 'DUMMY-PRIVATE-KEY');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const mgr = new McpSessionManager({ baseDir: __dirname });
+  const stuckTransport = createMockTransport({
+    handler(msg, t) {
+      if (msg.id === 1) t.emitStdout(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+    }
+  });
+  stuckTransport.close = () => new Promise(() => {});
+  const sess = new PersistentMcpSession({
+    targetName: 'stuck',
+    targetCfg: BASE_CONFIG.targets.backend,
+    fingerprint: 'fp',
+    transport: stuckTransport
+  });
+  await sess.initializeSession();
+  mgr.sessions.set('stuck', sess);
+  const t0 = Date.now();
+  await mgr.closeAll();
+  assert.ok(Date.now() - t0 < 1000);
+
+  const res = await processToolCall({ command: 'DeleteProject' });
+  assert.equal(res.status, 'error');
+  assert.match(res.error, /CodeGraph Error:/);
+  await shutdown();
+});
+
+test('McpSessionManager real local child process ensureSession + IndexRepository 45s decoupling fallback', async () => {
+  const fs = require('fs');
+  const tmpDir = fs.mkdtempSync('/tmp/cg-real-proc-');
+  const wrapperBin = path.join(tmpDir, 'mock-cbm');
+  const script = `#!/usr/bin/env node
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 1) {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+  } else if (msg.id && msg.method === 'tools/call') {
+    let out = {};
+    if (msg.params.name === 'index_repository') {
+      out = { project: 'tmp-slow-repo', state: 'running', async: true };
+    } else if (msg.params.name === 'list_projects') {
+      out = { projects: [{ name: 'real-local-ok' }] };
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: JSON.stringify(out) }] }
+    }) + '\\n');
+  }
+});
+`;
+  fs.writeFileSync(wrapperBin, script, { mode: 0o755 });
+
+  const cfg = loadRuntimeConfig({
+    baseDir: path.resolve(__dirname, '..'),
+    env: {
+      CODEGRAPH_CBM_BIN: wrapperBin,
+      CODEGRAPH_DEFAULT_TARGET: 'backend',
+      CODEGRAPH_DEFAULT_INDEX_MODE: 'moderate',
+      CODEGRAPH_QUERY_TIMEOUT_MS: '5000',
+      CODEGRAPH_INDEX_TIMEOUT_MS: '100'
+    },
+    hostsDoc: { hosts: {} }
+  });
+
+  const mgr = new McpSessionManager({ baseDir: path.resolve(__dirname, '..') });
+  try {
+    const rList = await executeResidentRequest(
+      { command: 'ListProjects', target: 'backend' },
+      { sessionManager: mgr, config: cfg }
+    );
+    assert.match(rList.result.content[0].text, /real-local-ok/);
+
+    // Now test IndexRepository hits timeoutMs budget (100ms) -> graceful running_in_background
+    const rBg = await executeResidentRequest(
+      { command: 'IndexRepository', target: 'backend', repo_path: '/tmp/slow-repo', timeout: 120 },
+      { sessionManager: mgr, config: cfg, pollIntervalMs: 25 }
+    );
+    assert.match(rBg.result.content[0].text, /running_in_background/);
+    assert.match(rBg.result.content[0].text, /优雅脱钩/);
+  } finally {
+    await mgr.closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

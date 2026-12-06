@@ -7,6 +7,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
 const { spawn, execFileSync } = require('child_process');
@@ -14,13 +15,50 @@ const { spawn, execFileSync } = require('child_process');
 const DEFAULT_CBM_BIN = '/home/spike/.local/bin/codebase-memory-mcp';
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
 const DEFAULT_INDEX_TIMEOUT_MS = 180000;
-const MANIFEST_HARD_TIMEOUT_CEILING_MS = 190000;
+const MANIFEST_HARD_TIMEOUT_CEILING_MS = 115000;
 const DEFAULT_MAX_OUTPUT_CHARS = 40000;
 const DEFAULT_INDEX_MODE = 'moderate';
 const MAX_EXEC_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 
+const MAX_IN_FLIGHT_PER_SESSION = 6;
+const SSH_READY_TIMEOUT_MS = 5000;
+const SSH_KEEPALIVE_INTERVAL_MS = 4000;
+const SSH_KEEPALIVE_COUNT_MAX = 2;
+const SHUTDOWN_FORCE_DESTROY_MS = 300;
+const SHUTDOWN_WAIT_TIMEOUT_MS = 800;
+const INDEX_ASYNC_WAIT_MS = 45000;
+const INDEX_POLL_INTERVAL_MS = 1500;
+const INDEX_BUSY_RETRY_DELAY_MS = 2000;
+const INDEX_BUSY_MAX_RETRIES = 2;
+const FRESHNESS_CACHE_TTL_MS = 30000;
+const FRESHNESS_PROBE_TIMEOUT_MS = 800;
+
 const ALLOWED_INDEX_MODES = new Set(['full', 'moderate', 'fast', 'cross-repo-intelligence']);
+const ALLOWED_CHANGE_SCOPES = new Set(['files', 'symbols', 'impact', 'tests']);
+const READ_ONLY_COMMANDS = new Set([
+  'SearchGraph',
+  'TracePath',
+  'GetSnippet',
+  'GetArchitecture',
+  'GetGraphSchema',
+  'SearchCode',
+  'QueryGraph',
+  'ListProjects',
+  'IndexStatus',
+  'DetectChanges'
+]);
+const FRESHNESS_ELIGIBLE_COMMANDS = new Set([
+  'SearchGraph',
+  'TracePath',
+  'GetSnippet',
+  'GetArchitecture',
+  'QueryGraph',
+  'DetectChanges'
+]);
+
+let residentInitialConfig = {};
+let cachedSsh2ClientClass = null;
 const ALLOWED_TRACE_MODES = new Set(['calls', 'data_flow', 'cross_service']);
 const ALLOWED_TRACE_DIRECTIONS = new Set(['both', 'inbound', 'outbound']);
 const ALLOWED_SEARCH_CODE_MODES = new Set(['compact', 'full', 'files']);
@@ -114,10 +152,17 @@ function readJsonIfExists(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
+function expandHomePath(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return filePath;
+  if (filePath === '~') return os.homedir();
+  if (filePath.startsWith('~/')) return path.join(os.homedir(), filePath.slice(2));
+  return filePath;
+}
+
 function loadRuntimeConfig(options = {}) {
   const baseDir = options.baseDir || __dirname;
   const fileEnv = readEnvFile(path.join(baseDir, 'config.env'));
-  const mergedEnv = { ...fileEnv, ...(options.env || process.env) };
+  const mergedEnv = { ...residentInitialConfig, ...fileEnv, ...(options.env || process.env) };
 
   const targetsPath = path.join(baseDir, 'targets.json');
   const fallbackTargetsPath = path.join(baseDir, 'targets.example.json');
@@ -177,6 +222,11 @@ function loadRuntimeConfig(options = {}) {
           (key === 'frontend' && cleanOptionalString(mergedEnv.CODEGRAPH_FRONTEND_SSH_KEY)) ||
           cleanOptionalString(baseSsh.privateKeyPath) ||
           cleanOptionalString(hostRecord?.privateKeyPath),
+        passphrase: cleanOptionalString(baseSsh.passphrase) || cleanOptionalString(hostRecord?.passphrase),
+        password:
+          (key === 'frontend' && cleanOptionalString(mergedEnv.CODEGRAPH_FRONTEND_SSH_PASSWORD)) ||
+          cleanOptionalString(baseSsh.password) ||
+          cleanOptionalString(hostRecord?.password),
         connectTimeoutSec: toPositiveInt(baseSsh.connectTimeoutSec) || 8
       };
     }
@@ -597,13 +647,17 @@ const COMMAND_BUILDERS = {
     mcpTool: 'index_repository',
     timeoutKind: 'index',
     buildPayload(args, targetCfg, config) {
+      const status = parseBool(args.status);
+      const indexWorktree = parseBool(args.index_worktree);
+      const asyncFlag = parseBool(args.async);
+      const nameOverride = cleanOptionalString(args.name);
       const mode =
         requireEnum(args.mode, ALLOWED_INDEX_MODES, 'mode') || config.defaultIndexMode || DEFAULT_INDEX_MODE;
       let repoPath = cleanOptionalString(args.repo_path) || cleanOptionalString(args.path);
       if (repoPath && repoPath.toLowerCase() === 'default') {
         repoPath = targetCfg.defaultRepoPath;
       }
-      if (!repoPath && mode === 'cross-repo-intelligence') {
+      if (!repoPath && (mode === 'cross-repo-intelligence' || status === true)) {
         repoPath = targetCfg.defaultRepoPath;
       }
       if (!repoPath) {
@@ -612,11 +666,19 @@ const COMMAND_BUILDERS = {
       if (!path.posix.isAbsolute(repoPath)) {
         throw new Error(`IndexRepository 的 repo_path 必须是绝对路径，实际收到: "${repoPath}"`);
       }
+      if (status === true) {
+        const payload = { repo_path: repoPath, status: true };
+        assignIfDefined(payload, 'name', nameOverride);
+        return { project: null, payload };
+      }
       const payload = {
         repo_path: repoPath,
         mode
       };
+      assignIfDefined(payload, 'name', nameOverride);
       assignIfDefined(payload, 'persistence', parseBool(args.persistence));
+      assignIfDefined(payload, 'index_worktree', indexWorktree);
+      assignIfDefined(payload, 'async', asyncFlag);
       assignIfDefined(payload, 'target_projects', parseStringArray(args.target_projects, 'target_projects'));
       return { project: null, payload };
     }
@@ -639,7 +701,7 @@ const COMMAND_BUILDERS = {
       const payload = { project };
       let baseBranch = cleanOptionalString(args.base_branch);
       const since = cleanOptionalString(args.since);
-      const scope = cleanOptionalString(args.scope);
+      const scope = requireEnum(args.scope, ALLOWED_CHANGE_SCOPES, 'scope');
       // Inject defaultBaseBranch (custom-main) even when scope/since are passed:
       // cbm 0.8.1 ignores `since` and defaults `base_branch` to "main" unless explicitly set,
       // while cbm >=0.12.1 overrides `base_branch` with `since` internally when both exist.
@@ -787,6 +849,13 @@ function extractMcpToolResponse(stdout) {
     return null;
   }
 
+  return parseMcpCallReply(callReply);
+}
+
+function parseMcpCallReply(callReply) {
+  if (!callReply || typeof callReply !== 'object') {
+    throw new Error('MCP tools/call 返回格式无效');
+  }
   if (callReply.error) {
     throw new Error(callReply.error.message || JSON.stringify(callReply.error));
   }
@@ -1438,6 +1507,1098 @@ function sendJsonAndExit(payload) {
   });
 }
 
+function getSsh2ClientClass(deps = {}) {
+  if (deps.Ssh2Client) return deps.Ssh2Client;
+  if (!cachedSsh2ClientClass) {
+    cachedSsh2ClientClass = require('ssh2').Client;
+  }
+  return cachedSsh2ClientClass;
+}
+
+function computeTargetConfigFingerprint(targetCfg) {
+  if (!targetCfg || typeof targetCfg !== 'object') return '';
+  return JSON.stringify({
+    transport: targetCfg.transport || 'local',
+    binPath: targetCfg.binPath || '',
+    hostDisabled: Boolean(targetCfg.hostDisabled),
+    ssh: targetCfg.ssh
+      ? {
+          host: targetCfg.ssh.host || '',
+          port: targetCfg.ssh.port || 22,
+          username: targetCfg.ssh.username || '',
+          privateKeyPath: targetCfg.ssh.privateKeyPath || '',
+          passphrase: targetCfg.ssh.passphrase || '',
+          password: targetCfg.ssh.password || '',
+          connectTimeoutSec: targetCfg.ssh.connectTimeoutSec || 8
+        }
+      : null
+  });
+}
+
+function createAbortError(message = 'CodeGraph 请求已被取消') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function createSessionDropError(message, { retryable = true } = {}) {
+  const err = new Error(message);
+  err.isSessionDrop = true;
+  err.retryable = retryable;
+  return err;
+}
+
+function enrichCbmError(err, targetName) {
+  const msg = err?.message || String(err);
+  if (/fingerprint_mismatch/i.test(msg)) {
+    return new Error(
+      `${msg}（检测到目标端 ${targetName} 后台运行着不同指纹的旧版 codebase-memory-mcp 守护进程；请在该机器结束旧会话后执行 codebase-memory-mcp daemon stop）`
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
+function delayWithSignal(ms, signal, { unref = false } = {}) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, ms);
+    if (unref && typeof timer.unref === 'function') timer.unref();
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function buildSsh2ConnectConfig(targetCfg, fsMod = fs) {
+  const sshCfg = targetCfg.ssh || {};
+  if (!sshCfg.host || !sshCfg.username) {
+    throw new Error('远端 SSH 配置不完整（缺少 host 或 username），请检查 Plugin/LinuxShellExecutor/hosts.json 或 targets.json');
+  }
+  const connectCfg = {
+    host: sshCfg.host,
+    port: sshCfg.port || 22,
+    username: sshCfg.username,
+    readyTimeout: Math.min((sshCfg.connectTimeoutSec || 8) * 1000, SSH_READY_TIMEOUT_MS),
+    keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
+    keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX
+  };
+  if (sshCfg.privateKeyPath) {
+    const keyPath = expandHomePath(sshCfg.privateKeyPath);
+    if (fsMod.existsSync(keyPath)) {
+      connectCfg.privateKey = fsMod.readFileSync(keyPath);
+      if (sshCfg.passphrase) connectCfg.passphrase = sshCfg.passphrase;
+    } else if (!sshCfg.password && !process.env.SSH_AUTH_SOCK) {
+      throw new Error(`远端 SSH 私钥文件不存在: ${keyPath}`);
+    }
+  }
+  if (sshCfg.password) {
+    connectCfg.password = sshCfg.password;
+  }
+  if (process.env.SSH_AUTH_SOCK) {
+    connectCfg.agent = process.env.SSH_AUTH_SOCK;
+  }
+  return connectCfg;
+}
+
+class PersistentMcpSession {
+  constructor({ targetName, targetCfg, fingerprint, transport, debug = false }) {
+    this.targetName = targetName;
+    this.targetCfg = targetCfg;
+    this.fingerprint = fingerprint;
+    this.transport = transport;
+    this.debug = Boolean(debug);
+    this.nextRequestId = 2;
+    this.inFlightCount = 0;
+    this.waitQueue = [];
+    this.pendingMap = new Map();
+    this.stdoutDecoder = new StringDecoder('utf8');
+    this.stdoutLineBuf = '';
+    this.stderrTail = '';
+    this.exitCode = null;
+    this.destroyed = false;
+    this.ready = false;
+    this.closeListeners = [];
+    this._bindTransport();
+  }
+
+  _bindTransport() {
+    this.transport.onStdout((chunk) => this._onStdoutChunk(chunk));
+    this.transport.onStderr((chunk) => this._onStderrChunk(chunk));
+    this.transport.onClose((info = {}) => {
+      if (info.exitCode !== undefined && info.exitCode !== null) {
+        this.exitCode = info.exitCode;
+      }
+      const detail = this._buildExitErrorMessage(info.error, info.exitCode, info.signal);
+      const retryable = !/fingerprint_mismatch/i.test(detail);
+      this.destroy(createSessionDropError(detail, { retryable }));
+    });
+  }
+
+  _buildExitErrorMessage(err, exitCode, signal) {
+    const tail = this.stderrTail.trim();
+    if (exitCode === 127 || /not found|No such file/i.test(tail)) {
+      return `目标端 ${this.targetName} 未找到可执行文件 ${this.targetCfg.binPath || DEFAULT_CBM_BIN}${tail ? `: ${tail}` : ''}`;
+    }
+    if (err) {
+      return `目标端 ${this.targetName} MCP 长连接异常断开: ${err.message || err}${tail ? ` | stderr: ${tail}` : ''}`;
+    }
+    return `目标端 ${this.targetName} MCP 长连接已关闭 (code=${exitCode ?? 'null'}, signal=${signal ?? 'null'})${tail ? ` | stderr: ${tail}` : ''}`;
+  }
+
+  _onStderrChunk(chunk) {
+    if (!chunk) return;
+    const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    this.stderrTail = (this.stderrTail + text).slice(-8192);
+  }
+
+  _onStdoutChunk(chunk) {
+    if (this.destroyed || !chunk) return;
+    const text = Buffer.isBuffer(chunk) ? this.stdoutDecoder.write(chunk) : String(chunk);
+    this.stdoutLineBuf += text;
+    if (this.stdoutLineBuf.length > MAX_EXEC_OUTPUT_BYTES) {
+      this.destroy(
+        createSessionDropError(
+          `目标端 ${this.targetName} 单行 MCP JSON 响应超过 ${MAX_EXEC_OUTPUT_BYTES} 字符安全上限，已熔断重连`,
+          { retryable: false }
+        )
+      );
+      return;
+    }
+
+    const lines = this.stdoutLineBuf.split(/\r?\n/);
+    this.stdoutLineBuf = lines.pop();
+    if (this.stdoutLineBuf.length > MAX_EXEC_OUTPUT_BYTES) {
+      this.destroy(
+        createSessionDropError(
+          `目标端 ${this.targetName} 单行 MCP JSON 响应超过 ${MAX_EXEC_OUTPUT_BYTES} 字符安全上限，已熔断重连`,
+          { retryable: false }
+        )
+      );
+      return;
+    }
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (!trimmed.startsWith('{')) {
+        if (this.debug) {
+          console.error(`[CodeGraph:${this.targetName}] ignore non-JSON line: ${trimmed.slice(0, 200)}`);
+        }
+        continue;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch (parseErr) {
+        if (this.debug) {
+          console.error(`[CodeGraph:${this.targetName}] ignore malformed JSON line: ${parseErr.message}`);
+        }
+        continue;
+      }
+      if (!msg || msg.id === undefined || msg.id === null) continue;
+      const pending = this.pendingMap.get(msg.id);
+      if (!pending) continue;
+      this.pendingMap.delete(msg.id);
+      pending.settleResolve(msg);
+    }
+  }
+
+  _drainWaitQueue() {
+    while (!this.destroyed && this.inFlightCount < MAX_IN_FLIGHT_PER_SESSION && this.waitQueue.length > 0) {
+      const next = this.waitQueue.shift();
+      next.grant();
+    }
+  }
+
+  _acquireSlot(signal) {
+    if (this.destroyed) {
+      return Promise.reject(createSessionDropError(`目标端 ${this.targetName} 长连接已关闭`, { retryable: true }));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
+    }
+    if (this.inFlightCount < MAX_IN_FLIGHT_PER_SESSION) {
+      this.inFlightCount += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        grant: () => {
+          cleanupAbort();
+          if (this.destroyed) {
+            reject(createSessionDropError(`目标端 ${this.targetName} 长连接已关闭`, { retryable: true }));
+            return;
+          }
+          this.inFlightCount += 1;
+          resolve();
+        },
+        abort: () => {
+          const idx = this.waitQueue.indexOf(entry);
+          if (idx !== -1) this.waitQueue.splice(idx, 1);
+          cleanupAbort();
+          reject(createAbortError());
+        },
+        rejectDrop: (dropErr) => {
+          cleanupAbort();
+          reject(dropErr);
+        }
+      };
+      const cleanupAbort = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', entry.abort);
+        }
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', entry.abort, { once: true });
+      }
+      this.waitQueue.push(entry);
+    });
+  }
+
+  _releaseSlot() {
+    this.inFlightCount = Math.max(0, this.inFlightCount - 1);
+    this._drainWaitQueue();
+  }
+
+  _sendRpc({ id, method, params, timeoutMs, signal, destroyOnTimeout = true }) {
+    return new Promise((resolve, reject) => {
+      if (this.destroyed) {
+        reject(createSessionDropError(`目标端 ${this.targetName} 长连接已关闭`, { retryable: true }));
+        return;
+      }
+      if (signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+
+      let settled = false;
+      let timer = null;
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+
+      const settleReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const handleInterrupt = (err, { sendCancel = true } = {}) => {
+        this.pendingMap.delete(id);
+        if (sendCancel && !this.destroyed) {
+          try {
+            this.transport.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'notifications/cancelled',
+                params: { requestId: id, reason: err.message }
+              })}\n`
+            );
+          } catch (_) {}
+        }
+        settleReject(err);
+        if (destroyOnTimeout && !this.destroyed) {
+          this.destroy(createSessionDropError(err.message, { retryable: false }));
+        }
+      };
+
+      const onAbort = () => {
+        handleInterrupt(createAbortError());
+      };
+
+      timer = setTimeout(() => {
+        handleInterrupt(new Error(`CodeGraph (${this.targetName}) 执行超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      this.pendingMap.set(id, { settleResolve, settleReject });
+
+      try {
+        this.transport.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method,
+            params
+          })}\n`
+        );
+      } catch (writeErr) {
+        this.pendingMap.delete(id);
+        const dropErr = createSessionDropError(
+          `向目标端 ${this.targetName} 写入 MCP 请求失败: ${writeErr.message}`,
+          { retryable: true }
+        );
+        settleReject(dropErr);
+        this.destroy(dropErr);
+      }
+    });
+  }
+
+  async initializeSession({ timeoutMs = 15000, signal } = {}) {
+    await this._acquireSlot(signal);
+    try {
+      const initReply = await this._sendRpc({
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'CodeGraph', version: '1.1.0' }
+        },
+        timeoutMs,
+        signal,
+        destroyOnTimeout: true
+      });
+      if (initReply?.error) {
+        throw enrichCbmError(
+          new Error(`MCP initialize 失败: ${initReply.error.message || JSON.stringify(initReply.error)}`),
+          this.targetName
+        );
+      }
+      this.transport.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      this.ready = true;
+    } finally {
+      this._releaseSlot();
+    }
+  }
+
+  async callTool(mcpTool, payload, { timeoutMs, signal, destroyOnTimeout = true } = {}) {
+    await this._acquireSlot(signal);
+    try {
+      const id = this.nextRequestId++;
+      const reply = await this._sendRpc({
+        id,
+        method: 'tools/call',
+        params: { name: mcpTool, arguments: payload },
+        timeoutMs,
+        signal,
+        destroyOnTimeout
+      });
+      return parseMcpCallReply(reply);
+    } finally {
+      this._releaseSlot();
+    }
+  }
+
+  onDestroyed(fn) {
+    if (this.destroyed) {
+      fn();
+      return;
+    }
+    this.closeListeners.push(fn);
+  }
+
+  destroy(reasonError) {
+    if (this.destroyed) return Promise.resolve();
+    this.destroyed = true;
+    this.ready = false;
+    try {
+      this.stdoutDecoder.end();
+    } catch (_) {}
+    this.stdoutLineBuf = '';
+
+    const dropErr =
+      reasonError || createSessionDropError(`目标端 ${this.targetName} MCP 会话已关闭`, { retryable: true });
+
+    while (this.waitQueue.length > 0) {
+      const entry = this.waitQueue.shift();
+      try {
+        entry.rejectDrop(dropErr);
+      } catch (_) {}
+    }
+
+    for (const [id, pending] of this.pendingMap.entries()) {
+      this.pendingMap.delete(id);
+      pending.settleReject(dropErr);
+    }
+
+    const listeners = this.closeListeners.splice(0, this.closeListeners.length);
+    for (const fn of listeners) {
+      try {
+        fn(dropErr);
+      } catch (_) {}
+    }
+
+    return this.transport.close();
+  }
+}
+
+function createLocalProcessTransport({ binPath }) {
+  const child = spawn(binPath, [], { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+  let closed = false;
+  let closeCb = null;
+  let killTimer = null;
+  let closeResolve = null;
+  const closePromise = new Promise((r) => {
+    closeResolve = r;
+  });
+
+  const emitClose = (info) => {
+    if (closed) return;
+    closed = true;
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+    if (closeResolve) {
+      const r = closeResolve;
+      closeResolve = null;
+      r();
+    }
+    if (closeCb) closeCb(info);
+  };
+
+  child.on('error', (err) => emitClose({ error: err }));
+  child.stdin.on('error', (err) => emitClose({ error: err }));
+  child.stdout.on('error', (err) => emitClose({ error: err }));
+  child.stderr.on('error', () => {});
+  child.on('close', (code, signal) => emitClose({ exitCode: code, signal }));
+
+  return {
+    write(data) {
+      if (closed || !child.stdin.writable) {
+        throw new Error('本地 MCP stdin 不可写');
+      }
+      child.stdin.write(data);
+    },
+    onStdout(fn) {
+      child.stdout.on('data', fn);
+    },
+    onStderr(fn) {
+      child.stderr.on('data', fn);
+    },
+    onClose(fn) {
+      closeCb = fn;
+      if (closed) fn({});
+    },
+    close() {
+      if (closed) return Promise.resolve();
+      try {
+        child.stdin.end();
+      } catch (_) {}
+      try {
+        child.kill('SIGTERM');
+      } catch (_) {}
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch (_) {}
+        emitClose({ signal: 'SIGKILL' });
+      }, SHUTDOWN_FORCE_DESTROY_MS);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+      return Promise.race([
+        closePromise,
+        new Promise((r) => {
+          const t = setTimeout(r, SHUTDOWN_FORCE_DESTROY_MS + 50);
+          if (typeof t.unref === 'function') t.unref();
+        })
+      ]);
+    }
+  };
+}
+
+function createSsh2ExecTransport({ targetName, targetCfg, deps = {} }) {
+  const Ssh2Client = getSsh2ClientClass(deps);
+  const connectCfg = buildSsh2ConnectConfig(targetCfg, deps.fs || fs);
+  const binPath = targetCfg.binPath || DEFAULT_CBM_BIN;
+  const remoteCmd = posixSingleQuote(binPath);
+
+  return new Promise((resolve, reject) => {
+    const client = new Ssh2Client();
+    let settled = false;
+    let streamRef = null;
+    let closed = false;
+    let closeCb = null;
+    let exitCode = null;
+    let forceDestroyTimer = null;
+    let closeResolve = null;
+    const closePromise = new Promise((r) => {
+      closeResolve = r;
+    });
+
+    const emitClose = (info = {}) => {
+      if (closed) return;
+      closed = true;
+      if (forceDestroyTimer) {
+        clearTimeout(forceDestroyTimer);
+        forceDestroyTimer = null;
+      }
+      if (closeResolve) {
+        const r = closeResolve;
+        closeResolve = null;
+        r();
+      }
+      if (!settled) {
+        settled = true;
+        reject(info.error || new Error(`SSH 连接 ${targetName} 在握手完成前已关闭`));
+        return;
+      }
+      if (closeCb) closeCb({ exitCode, ...info });
+    };
+
+    const failConnect = (err) => {
+      if (!settled) {
+        settled = true;
+        try {
+          client.destroy();
+        } catch (_) {}
+        reject(new Error(`SSH 连接目标端 ${targetName} (${connectCfg.host}:${connectCfg.port}) 失败: ${err.message}`));
+        return;
+      }
+      emitClose({ error: err });
+    };
+
+    client.on('error', failConnect);
+    client.on('close', () => emitClose({}));
+    client.on('end', () => emitClose({}));
+
+    client.on('ready', () => {
+      client.exec(remoteCmd, (execErr, stream) => {
+        if (execErr) {
+          failConnect(execErr);
+          return;
+        }
+        streamRef = stream;
+        stream.on('error', (err) => emitClose({ error: err }));
+        stream.stderr.on('error', () => {});
+        stream.on('exit', (code, signal) => {
+          exitCode = code;
+          if (code === 127) {
+            emitClose({ exitCode: code, signal });
+          }
+        });
+        stream.on('close', (code, signal) => {
+          if (code !== undefined && code !== null) exitCode = code;
+          emitClose({ exitCode, signal });
+        });
+
+        settled = true;
+        resolve({
+          write(data) {
+            if (closed || !streamRef || !streamRef.writable) {
+              throw new Error('远端 SSH exec 流不可写');
+            }
+            streamRef.write(data);
+          },
+          onStdout(fn) {
+            streamRef.on('data', fn);
+          },
+          onStderr(fn) {
+            streamRef.stderr.on('data', fn);
+          },
+          onClose(fn) {
+            closeCb = fn;
+            if (closed) fn({ exitCode });
+          },
+          close() {
+            if (closed) return Promise.resolve();
+            try {
+              if (streamRef) {
+                streamRef.end();
+                streamRef.destroy();
+              }
+            } catch (_) {}
+            try {
+              client.end();
+            } catch (_) {}
+            forceDestroyTimer = setTimeout(() => {
+              try {
+                client.destroy();
+              } catch (_) {}
+              emitClose({ signal: 'SIGKILL' });
+            }, SHUTDOWN_FORCE_DESTROY_MS);
+            if (typeof forceDestroyTimer.unref === 'function') forceDestroyTimer.unref();
+            return Promise.race([
+              closePromise,
+              new Promise((r) => {
+                const t = setTimeout(r, SHUTDOWN_FORCE_DESTROY_MS + 50);
+                if (typeof t.unref === 'function') t.unref();
+              })
+            ]);
+          }
+        });
+      });
+    });
+
+    try {
+      client.connect(connectCfg);
+    } catch (err) {
+      failConnect(err);
+    }
+  });
+}
+
+class McpSessionManager {
+  constructor(deps = {}) {
+    this.deps = deps;
+    this.sessions = new Map();
+    this.connectingPromises = new Map();
+    this.freshnessCache = new Map();
+    this.shuttingDown = false;
+  }
+
+  reconcileTargets(config) {
+    const validNames = new Set(Object.keys(config?.targets || {}));
+    for (const [targetName, session] of Array.from(this.sessions.entries())) {
+      const targetCfg = config?.targets?.[targetName];
+      if (!validNames.has(targetName) || targetCfg?.hostDisabled) {
+        this.sessions.delete(targetName);
+        this.invalidateFreshnessForTarget(targetName);
+        void session.destroy(createSessionDropError(`目标端 ${targetName} 配置已禁用或移除`, { retryable: false }));
+      }
+    }
+  }
+
+  invalidateFreshnessForTarget(targetName) {
+    const prefix = `${targetName}::`;
+    for (const key of Array.from(this.freshnessCache.keys())) {
+      if (key.startsWith(prefix)) this.freshnessCache.delete(key);
+    }
+  }
+
+  invalidateFreshness(targetName, project) {
+    if (!project) return;
+    this.freshnessCache.delete(`${targetName}::${project}`);
+  }
+
+  async ensureSession(targetName, targetCfg, config, { signal } = {}) {
+    if (this.shuttingDown) {
+      throw new Error('CodeGraph 插件正在关闭，拒绝建立新连接');
+    }
+    this.reconcileTargets(config);
+
+    if (targetCfg.hostDisabled) {
+      throw new Error(`目标端 ${targetName} 对应的主机 ${targetCfg.hostId || ''} 已在 hosts.json 中禁用 (enabled: false)`);
+    }
+
+    const fingerprint = computeTargetConfigFingerprint(targetCfg);
+    const existing = this.sessions.get(targetName);
+    if (existing && !existing.destroyed && existing.ready && existing.fingerprint === fingerprint) {
+      return existing;
+    }
+    if (existing) {
+      this.sessions.delete(targetName);
+      this.invalidateFreshnessForTarget(targetName);
+      await existing.destroy(createSessionDropError(`目标端 ${targetName} 配置变更，重建连接`, { retryable: false }));
+    }
+
+    const inFlightConnect = this.connectingPromises.get(targetName);
+    if (inFlightConnect && inFlightConnect.fingerprint === fingerprint) {
+      return inFlightConnect.promise;
+    }
+
+    const connectPromise = (async () => {
+      const transportKind = targetCfg.transport === 'ssh' ? 'ssh' : 'local';
+      let transport;
+      if (transportKind === 'ssh') {
+        transport = await createSsh2ExecTransport({ targetName, targetCfg, deps: this.deps });
+      } else {
+        const binPath = resolveLocalCbmBinary(targetCfg.binPath, { baseDir: this.deps.baseDir || __dirname });
+        if (!fs.existsSync(binPath)) {
+          throw new Error(`本地 codebase-memory-mcp 二进制不存在: ${binPath}`);
+        }
+        transport = createLocalProcessTransport({ binPath });
+      }
+
+      const session = new PersistentMcpSession({
+        targetName,
+        targetCfg,
+        fingerprint,
+        transport,
+        debug: config.debug
+      });
+      session.onDestroyed(() => {
+        if (this.sessions.get(targetName) === session) {
+          this.sessions.delete(targetName);
+        }
+      });
+
+      try {
+        await session.initializeSession({
+          timeoutMs: Math.min(config.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS, 20000),
+          signal
+        });
+      } catch (err) {
+        await session.destroy(err);
+        throw err;
+      }
+
+      if (this.shuttingDown) {
+        await session.destroy(new Error('CodeGraph 插件正在关闭'));
+        throw new Error('CodeGraph 插件正在关闭');
+      }
+
+      this.sessions.set(targetName, session);
+      return session;
+    })();
+
+    const record = { fingerprint, promise: connectPromise };
+    this.connectingPromises.set(targetName, record);
+    try {
+      return await connectPromise;
+    } finally {
+      if (this.connectingPromises.get(targetName) === record) {
+        this.connectingPromises.delete(targetName);
+      }
+    }
+  }
+
+  async callWithResilience({ targetName, targetCfg, config, command, mcpTool, payload, timeoutMs, signal }) {
+    const canRetryOnce = READ_ONLY_COMMANDS.has(command);
+    let attempts = 0;
+    while (true) {
+      attempts += 1;
+      let session;
+      try {
+        session = await this.ensureSession(targetName, targetCfg, config, { signal });
+        return await session.callTool(mcpTool, payload, { timeoutMs, signal, destroyOnTimeout: true });
+      } catch (err) {
+        const enriched = enrichCbmError(err, targetName);
+        if (
+          canRetryOnce &&
+          attempts === 1 &&
+          err?.isSessionDrop &&
+          err?.retryable !== false &&
+          !signal?.aborted &&
+          !this.shuttingDown
+        ) {
+          if (config.debug) {
+            console.error(`[CodeGraph:${targetName}] read-only call retrying once after session drop: ${enriched.message}`);
+          }
+          continue;
+        }
+        throw enriched;
+      }
+    }
+  }
+
+  async checkFreshnessNote({ targetName, targetCfg, config, command, project, signal }) {
+    if (!FRESHNESS_ELIGIBLE_COMMANDS.has(command)) return '';
+    const effectiveProject = cleanOptionalString(project) || cleanOptionalString(targetCfg?.defaultProject);
+    if (!effectiveProject || signal?.aborted || this.shuttingDown) return '';
+
+    const cacheKey = `${targetName}::${effectiveProject}`;
+    const now = Date.now();
+    const cached = this.freshnessCache.get(cacheKey);
+    if (cached && now - cached.checkedAt < FRESHNESS_CACHE_TTL_MS) {
+      return cached.isCommitMismatch ? cached.note : '';
+    }
+
+    const session = this.sessions.get(targetName);
+    if (!session || session.destroyed || !session.ready) return '';
+
+    try {
+      const probe = await session.callTool(
+        'index_status',
+        { project: effectiveProject, verbose: true, format: 'json' },
+        { timeoutMs: FRESHNESS_PROBE_TIMEOUT_MS, signal, destroyOnTimeout: false }
+      );
+      const reasons = Array.isArray(probe?.freshness?.reasons) ? probe.freshness.reasons : [];
+      const isCommitMismatch = reasons.includes('indexed_checkout_mismatch');
+      const note = isCommitMismatch
+        ? `[图谱新鲜度提示: 检测到项目 ${effectiveProject} 存在新的 Git 提交或分支切换（indexed_checkout_mismatch），当前行号/符号可能滞后；若需同步最新结构可调用 IndexRepository。]`
+        : '';
+      if (this.freshnessCache.size > 200) this.freshnessCache.clear();
+      this.freshnessCache.set(cacheKey, { checkedAt: Date.now(), isCommitMismatch, note });
+      return note;
+    } catch (_) {
+      this.freshnessCache.set(cacheKey, { checkedAt: Date.now(), isCommitMismatch: false, note: '' });
+      return '';
+    }
+  }
+
+  async closeAll() {
+    this.shuttingDown = true;
+    this.freshnessCache.clear();
+    const allSessions = Array.from(this.sessions.values());
+    this.sessions.clear();
+    let shutdownTimer = null;
+    try {
+      await Promise.race([
+        Promise.allSettled(allSessions.map((s) => s.destroy(new Error('CodeGraph 插件关闭')))),
+        new Promise((resolve) => {
+          shutdownTimer = setTimeout(resolve, SHUTDOWN_WAIT_TIMEOUT_MS);
+        })
+      ]);
+    } catch (_) {
+      // Ignore shutdown close errors
+    } finally {
+      if (shutdownTimer) clearTimeout(shutdownTimer);
+    }
+  }
+}
+
+let residentSessionManager = new McpSessionManager({ baseDir: __dirname });
+
+function parseAsyncJobState(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (typeof res.state === 'string') return res.state.toLowerCase();
+  if (typeof res.__rawText === 'string') {
+    const m = res.__rawText.match(/\bstate\s*:\s*(queued|running|succeeded|failed|cancelled)\b/i);
+    if (m) return m[1].toLowerCase();
+  }
+  return null;
+}
+
+function inferProjectNameFromRepo(repoPath) {
+  if (!repoPath || typeof repoPath !== 'string') return null;
+  const trimmed = repoPath.replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return null;
+  return trimmed.replace(/\//g, '-');
+}
+
+async function runAsyncIndexRepository({ sessionManager, targetName, targetCfg, config, payload, timeoutMs, signal, pollIntervalMs = INDEX_POLL_INTERVAL_MS }) {
+  const asyncPayload = { ...payload, async: true };
+  let startRes = null;
+
+  for (let attempt = 0; attempt <= INDEX_BUSY_MAX_RETRIES; attempt++) {
+    try {
+      startRes = await sessionManager.callWithResilience({
+        targetName,
+        targetCfg,
+        config,
+        command: 'IndexRepository',
+        mcpTool: 'index_repository',
+        payload: asyncPayload,
+        timeoutMs: Math.min(config.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS, timeoutMs),
+        signal
+      });
+      break;
+    } catch (err) {
+      const msg = err?.message || '';
+      const isRetryableBusy = /job limit reached|still being cancelled/i.test(msg);
+      if (isRetryableBusy && attempt < INDEX_BUSY_MAX_RETRIES && !signal?.aborted) {
+        await delayWithSignal(INDEX_BUSY_RETRY_DELAY_MS, signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const projectKey =
+    cleanOptionalString(startRes?.project) ||
+    cleanOptionalString(payload.name) ||
+    inferProjectNameFromRepo(payload.repo_path) ||
+    cleanOptionalString(targetCfg?.defaultProject);
+  const statusPayload = {
+    repo_path: payload.repo_path,
+    status: true
+  };
+  if (payload.name) statusPayload.name = payload.name;
+
+  const waitBudgetMs = Math.min(INDEX_ASYNC_WAIT_MS, timeoutMs);
+  const deadline = Date.now() + waitBudgetMs;
+  let lastStatus = startRes;
+  let state = parseAsyncJobState(startRes) || 'queued';
+
+  while (state === 'queued' || state === 'running') {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return {
+        status: 'running_in_background',
+        project: projectKey,
+        repo_path: payload.repo_path,
+        mode: payload.mode,
+        state,
+        async: true,
+        message: `建图已由目标端 (${targetName}) 后台异步接管运行，等待超过 ${Math.round(waitBudgetMs / 1000)} 秒后优雅脱钩（不阻塞日常查图）；请稍后调用 IndexStatus 或 IndexRepository(status:true) 查看完成状态。`
+      };
+    }
+
+    await delayWithSignal(Math.min(pollIntervalMs, remaining), signal);
+
+    lastStatus = await sessionManager.callWithResilience({
+      targetName,
+      targetCfg,
+      config,
+      command: 'IndexRepository',
+      mcpTool: 'index_repository',
+      payload: statusPayload,
+      timeoutMs: Math.min(config.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS, Math.max(5000, deadline - Date.now() + 2000)),
+      signal
+    });
+    state = parseAsyncJobState(lastStatus) || state;
+  }
+
+  if (state === 'failed' || state === 'cancelled') {
+    const detail = lastStatus?.error || lastStatus?.message || lastStatus?.__rawText || `state=${state}`;
+    throw new Error(`异步建图任务未完成 (${state}): ${detail}`);
+  }
+
+  if (projectKey) {
+    sessionManager.invalidateFreshness(targetName, projectKey);
+    try {
+      const stats = await sessionManager.callWithResilience({
+        targetName,
+        targetCfg,
+        config,
+        command: 'IndexStatus',
+        mcpTool: 'index_status',
+        payload: { project: projectKey, format: 'json' },
+        timeoutMs: Math.min(config.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS, 15000),
+        signal
+      });
+      if (stats && typeof stats === 'object' && !stats.__rawText) {
+        return {
+          ...stats,
+          async: true,
+          state: 'succeeded',
+          started_at: lastStatus?.started_at,
+          finished_at: lastStatus?.finished_at
+        };
+      }
+    } catch (_) {
+      // Fall back to job completion payload if supplemental index_status fails
+    }
+  }
+
+  return lastStatus;
+}
+
+async function executeResidentRequest(rawReq, { signal, sessionManager = residentSessionManager, baseDir = __dirname, config: overrideConfig, pollIntervalMs = INDEX_POLL_INTERVAL_MS } = {}) {
+  const config = overrideConfig || loadRuntimeConfig({ baseDir });
+  const args = normalizeRequestArgs(rawReq);
+  const command = resolveCommand(args);
+  const builder = COMMAND_BUILDERS[command];
+  const requestedTarget =
+    cleanOptionalString(args.target) || cleanOptionalString(args.host) || cleanOptionalString(args.machine);
+  const { targetName, targetCfg } = resolveTarget(requestedTarget, config);
+  const { project, payload, ...meta } = builder.buildPayload(args, targetCfg, config);
+  const requestedTimeout = toPositiveInt(args.timeout);
+  const defaultTimeout = builder.timeoutKind === 'index' ? config.indexTimeoutMs : config.queryTimeoutMs;
+  const timeoutMs = Math.min(requestedTimeout || defaultTimeout, MANIFEST_HARD_TIMEOUT_CEILING_MS);
+
+  if (config.debug) {
+    console.error(`[CodeGraph] resident target=${targetName} cmd=${command} tool=${builder.mcpTool} payload=${JSON.stringify(payload)}`);
+  }
+
+  let data;
+  if (command === 'IndexRepository' && payload.status !== true && payload.mode !== 'cross-repo-intelligence') {
+    data = await runAsyncIndexRepository({
+      sessionManager,
+      targetName,
+      targetCfg,
+      config,
+      payload,
+      timeoutMs,
+      signal,
+      pollIntervalMs
+    });
+  } else {
+    data = await sessionManager.callWithResilience({
+      targetName,
+      targetCfg,
+      config,
+      command,
+      mcpTool: builder.mcpTool,
+      payload,
+      timeoutMs,
+      signal
+    });
+  }
+
+  const formattedText = formatResultText({
+    command,
+    targetName,
+    project: project || data?.project || null,
+    data,
+    maxOutputChars: config.maxOutputChars,
+    meta
+  });
+
+  const freshnessNote = await sessionManager.checkFreshnessNote({
+    targetName,
+    targetCfg,
+    config,
+    command,
+    project,
+    signal
+  });
+
+  const finalText = freshnessNote ? `${freshnessNote}\n${formattedText}` : formattedText;
+  return {
+    status: 'success',
+    result: {
+      content: [{ type: 'text', text: finalText }]
+    }
+  };
+}
+
+async function warmUpBackend(deps = {}) {
+  let debug = process.env.CODEGRAPH_DEBUG === 'true';
+  try {
+    const config = deps.config || loadRuntimeConfig({ baseDir: deps.baseDir || __dirname });
+    debug = Boolean(config.debug);
+    if (!config.targets?.backend) return;
+    await (deps.sessionManager || residentSessionManager).ensureSession('backend', config.targets.backend, config);
+  } catch (err) {
+    if (debug) {
+      console.error(`[CodeGraph] background backend warmup skipped: ${err.message}`);
+    }
+  }
+}
+
+function initialize(initialConfig = {}, _dependencies = {}) {
+  residentInitialConfig = initialConfig && typeof initialConfig === 'object' ? { ...initialConfig } : {};
+  if (residentSessionManager) {
+    residentSessionManager.shuttingDown = false;
+  } else {
+    residentSessionManager = new McpSessionManager({ baseDir: __dirname });
+  }
+  void warmUpBackend();
+  return true;
+}
+
+async function processToolCall(args, directContext = {}) {
+  try {
+    return await executeResidentRequest(args, {
+      signal: directContext?.signal,
+      sessionManager: residentSessionManager,
+      baseDir: __dirname
+    });
+  } catch (err) {
+    return {
+      status: 'error',
+      error: `CodeGraph Error: ${err?.message || String(err)}`
+    };
+  }
+}
+
+async function shutdown() {
+  if (residentSessionManager) {
+    await residentSessionManager.closeAll();
+  }
+}
+
 async function main() {
   let input = '';
   process.stdin.setEncoding('utf8');
@@ -1473,9 +2634,20 @@ module.exports = {
   buildRemoteSshArgs,
   buildMcpStdioInput,
   extractMcpToolResponse,
+  parseMcpCallReply,
   resolveLocalCbmBinary,
   defaultRunCommand,
   executeCbmMcp,
   runRequest,
-  COMMAND_BUILDERS
+  COMMAND_BUILDERS,
+  MANIFEST_HARD_TIMEOUT_CEILING_MS,
+  initialize,
+  processToolCall,
+  shutdown,
+  PersistentMcpSession,
+  McpSessionManager,
+  executeResidentRequest,
+  computeTargetConfigFingerprint,
+  expandHomePath,
+  buildSsh2ConnectConfig
 };

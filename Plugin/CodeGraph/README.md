@@ -1,6 +1,6 @@
 # CodeGraph Plugin
 
-`CodeGraph` 将多机上的 `codebase-memory-mcp` 代码知识图谱收拢为一个统一 VCP 同步插件（通过 MCP stdio JSON-RPC 2.0 通信，零第三方 npm 依赖，兼容 `<<<[TOOL_REQUEST]>>>` 与原生 `vcptools` 调用）：
+`CodeGraph` 将多机上的 `codebase-memory-mcp` 代码知识图谱收拢为一个统一 VCP 常驻单通道插件（`hybridservice` + `direct` 协议，本地通过常驻 stdio 子进程、远端通过按需懒加载 `ssh2` 长连接通信，亦兼容独立 CLI `<<<[TOOL_REQUEST]>>>` 与原生 `vcptools` 调用）：
 
 - `target="backend"`（默认）：后端服务端仓库（默认按作者自用环境指向本机 `pi5plus4`），复用既有 `~/.cache/codebase-memory-mcp/*.db`，默认项目 `home-spike-workspace-Agents-Driven-Projects-vcp`。
 - `target="frontend"`（可选）：前端客户端仓库（通过 SSH 复用 `Plugin/LinuxShellExecutor/hosts.json` 中 `laptop` 配置，或由 `targets.json` / `config.env` 覆盖），默认项目 `home-spike-workspace-Agents-Driven-Projects-vcp-chat`。
@@ -38,6 +38,7 @@
 
 ## 索引策略与安全边界
 
-- `IndexRepository` 默认使用 `mode: "moderate"`（包含完整跨文件调用解析与语义向量，跳过测试/文档/构建产物与 C `#define` 宏）；仅按需显式传 `mode: "full"`。
-- `DetectChanges` 在查询 `backend` / `frontend` 默认仓库且未传 `base_branch` 时自动使用 `defaultBaseBranch`（当前为 `custom-main`；若同时传 `since`，`v0.12.1` 会按 `since` 作为对比起点）。
+- `IndexRepository` 默认使用 `mode: "moderate"`（包含完整跨文件调用解析与语义向量，跳过测试/文档/构建产物与 C `#define` 宏）；`direct` 常驻模式下普通建图内部自动转后台 `async: true` 并等待最多 45 秒后按需优雅脱钩（可通过 `status: true` 查看状态），绝不阻塞日常并发查图。
+- `DetectChanges` 支持 `scope: 'files' | 'impact' | 'tests'`（向后兼容 `'symbols'`），在查询默认仓库且未传 `base_branch` 时自动使用 `defaultBaseBranch`（当前为 `custom-main`；若同时传 `since`，会按 `since` 作为对比起点）。
+- **工具内轻量新鲜度提示**：只读查图命令通过 30 秒缓存内联调用 `index_status(verbose: true, format: 'json')`，仅在检测到 `indexed_checkout_mismatch`（真实 Git 提交或分支切换）时附带滞后提示，零噪音屏蔽未提交的日常手改编辑。
 - `delete_project`、`manage_adr`、`ingest_traces` 已在插件侧双重白名单屏蔽。
